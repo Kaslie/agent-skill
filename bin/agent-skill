@@ -1,0 +1,79 @@
+#!/usr/bin/env -S python3 -IB
+"""Run reviewed read-only workflows; manage releases separately from execution."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'share/agent-skills'))
+from runtime import CLIENTS, NAMES, database, execute, packed
+from releases import bootstrap, describe, regression, release
+
+
+def cli():
+    parser=argparse.ArgumentParser(description=__doc__,allow_abbrev=False)
+    sub=parser.add_subparsers(dest='command',required=True)
+    for name in ('run','batch'):
+        p=sub.add_parser(name,allow_abbrev=False)
+        p.add_argument('--client',choices=CLIENTS,default='manual')
+        p.add_argument('--session',help='nonsecret tag, audit results expire after 30 minutes')
+        if name=='run':
+            p.add_argument('skill',choices=NAMES)
+            p.add_argument('args',nargs='+')
+    for name in ('init','list','selftest','report'):
+        sub.add_parser(name)
+    for name in ('promote','rollback','revalidate'):
+        p=sub.add_parser(name)
+        p.add_argument('skill',choices=NAMES)
+        if name=='rollback':
+            p.add_argument('version',type=int)
+    p=sub.add_parser('benchmark')
+    p.add_argument('--rounds',type=int,choices=range(1,11),default=5)
+    p.add_argument('--local-model',choices=['nano','stq'],help='opt into local model before/after trials (two requests per round)')
+    opts=parser.parse_args()
+    op=opts.command
+    os.umask(0o077)
+    db=database()
+    try:
+        if op=='init':
+            return bootstrap(db)
+        if op=='list':
+            return describe(db)
+        if op=='selftest':
+            return dict(regression={n:regression(n) for n in (1,2,4)})
+        if op in ('promote','rollback','revalidate'):
+            return release(db,op,opts.skill,getattr(opts,'version',None))
+        if op in ('report','benchmark'):
+            import measure
+            if op=='report':
+                return measure.report(db)
+            return measure.sample(db,opts.rounds,opts.local_model)
+        if op=='batch':
+            raw=sys.stdin.buffer.read(65537)
+            if len(raw)>65536:
+                raise ValueError('batch input limit exceeded')
+            jobs=json.loads(raw)
+        else:
+            jobs=[dict(skill=opts.skill,args=opts.args)]
+        return execute(db,Path.cwd(),jobs,opts.client,opts.session)
+    finally:
+        db.close()
+
+
+if __name__=='__main__':
+    try:
+        result=cli()
+    except (json.JSONDecodeError,RecursionError,UnicodeError):
+        result=dict(status='blocked',reason='invalid JSON or encoding')
+    except ValueError as exc:
+        result=dict(status='blocked',reason=str(exc)[:200])
+    except (OSError,sqlite3.Error,subprocess.SubprocessError,StopIteration):
+        result=dict(status='blocked',reason='unavailable dependency, storage, provider or terminal')
+    print(packed(result))
+    status=result.get('status','complete')
+    if result.get('outcome','verified')!='verified':
+        sys.exit(2)
+    sys.exit({'complete':0,'no_matches':1,'partial':2,'blocked':2,'invalid':3}[status])
